@@ -9,15 +9,19 @@ import {
   UnauthorizedError,
 } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
+import { createWithGeneratedIdentifier } from "@/lib/identifier";
 import {
   countOtherActiveAdmins,
   safeDeleteUserAccount,
   safeToggleUserActiveStatus,
 } from "@/lib/user-lifecycle";
 import {
+  adminResetUserPasswordSchema,
+  adminUpdateUserPasswordSchema,
   createStaffUserSchema,
   updateUserIdentifierSchema,
   updateUserRolesSchema,
+  type AdminUpdateUserPasswordInput,
   type CreateStaffUserInput,
   type UpdateUserIdentifierInput,
   type UpdateUserRolesInput,
@@ -26,6 +30,23 @@ import {
 export interface AdminUserActionResult {
   success: boolean;
   error?: string;
+  generatedIdentifier?: string;
+  temporaryPassword?: string;
+}
+
+/**
+ * Menghasilkan format YYYYMMDD sesuai tanggal hari ini di WIB (Asia/Jakarta),
+ * misal 13 Desember 2026 -> "20261213".
+ */
+function getTodayPasswordWib(): string {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Jakarta",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  })
+    .format(new Date())
+    .replaceAll("-", "");
 }
 
 function handleAdminUserError(error: unknown): AdminUserActionResult {
@@ -87,49 +108,54 @@ export async function createStaffUserAction(
     const needsTeacherProfile = data.roles.includes("TEACHER");
     const needsStudentProfile = data.roles.includes("STUDENT");
 
-    await prisma.$transaction(async (tx) => {
-      const user = await tx.user.create({
-        data: {
-          identifier: data.identifier,
-          email: data.email,
-          username: data.username,
-          passwordHash,
-          fullName: data.fullName,
-          gender: data.gender,
-          phone: data.phone,
-          address: data.address,
-          roles: data.roles,
-          isActive: true,
-        },
-      });
-
-      if (needsStaffProfile) {
-        await tx.staffProfile.create({
+    const generatedIdentifier = await createWithGeneratedIdentifier(
+      data.roles,
+      async (tx, identifier) => {
+        const user = await tx.user.create({
           data: {
-            userId: user.id,
-            position: data.position,
-            notes: data.notes,
-            canAssistSessionInput: data.canAssistSessionInput,
-            canManageTeacherStaffRole: data.canManageTeacherStaffRole,
+            identifier,
+            email: data.email,
+            username: data.username,
+            passwordHash,
+            fullName: data.fullName,
+            gender: data.gender,
+            phone: data.phone,
+            address: data.address,
+            roles: data.roles,
+            isActive: true,
           },
         });
-      }
 
-      if (needsTeacherProfile) {
-        await tx.teacherProfile.create({
-          data: { userId: user.id },
-        });
-      }
+        if (needsStaffProfile) {
+          await tx.staffProfile.create({
+            data: {
+              userId: user.id,
+              position: data.position,
+              notes: data.notes,
+              canAssistSessionInput: data.canAssistSessionInput,
+              canManageTeacherStaffRole: data.canManageTeacherStaffRole,
+            },
+          });
+        }
 
-      if (needsStudentProfile) {
-        await tx.studentProfile.create({
-          data: { userId: user.id },
-        });
+        if (needsTeacherProfile) {
+          await tx.teacherProfile.create({
+            data: { userId: user.id },
+          });
+        }
+
+        if (needsStudentProfile) {
+          await tx.studentProfile.create({
+            data: { userId: user.id },
+          });
+        }
+
+        return identifier;
       }
-    });
+    );
 
     revalidateAdminUserPaths();
-    return { success: true };
+    return { success: true, generatedIdentifier };
   } catch (error) {
     return handleAdminUserError(error);
   }
@@ -374,6 +400,88 @@ export async function toggleStaffTeacherRolePermissionAction(
     revalidateAdminUserPaths();
     revalidatePath("/staff/teachers");
     return { success: true };
+  } catch (error) {
+    return handleAdminUserError(error);
+  }
+}
+
+export async function adminUpdateUserPasswordAction(
+  input: AdminUpdateUserPasswordInput
+): Promise<AdminUserActionResult> {
+  try {
+    await requireRole(["ADMIN"]);
+    const parsed = adminUpdateUserPasswordSchema.safeParse(input);
+    if (!parsed.success) {
+      return {
+        success: false,
+        error:
+          parsed.error.issues[0]?.message ?? "Input password tidak valid.",
+      };
+    }
+
+    const { userId, newPassword } = parsed.data;
+    const target = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { id: true },
+    });
+
+    if (!target) {
+      return { success: false, error: "Akun pengguna tidak ditemukan." };
+    }
+
+    const passwordHash = await hashPassword(newPassword);
+    await prisma.user.update({
+      where: { id: userId },
+      data: { passwordHash },
+    });
+
+    revalidateAdminUserPaths();
+    return { success: true };
+  } catch (error) {
+    return handleAdminUserError(error);
+  }
+}
+
+export async function adminResetUserPasswordToTodayAction(
+  userId: string
+): Promise<AdminUserActionResult> {
+  try {
+    const admin = await requireRole(["ADMIN"]);
+    const parsed = adminResetUserPasswordSchema.safeParse({ userId });
+    if (!parsed.success) {
+      return {
+        success: false,
+        error: parsed.error.issues[0]?.message ?? "ID pengguna tidak valid.",
+      };
+    }
+
+    if (parsed.data.userId === admin.id) {
+      return {
+        success: false,
+        error:
+          "Gunakan form Ganti Password di halaman Profil Saya untuk mengubah password akun Anda sendiri.",
+      };
+    }
+
+    const target = await prisma.user.findUnique({
+      where: { id: parsed.data.userId },
+      select: { id: true },
+    });
+
+    if (!target) {
+      return { success: false, error: "Akun pengguna tidak ditemukan." };
+    }
+
+    const temporaryPassword = getTodayPasswordWib();
+    const passwordHash = await hashPassword(temporaryPassword);
+
+    await prisma.user.update({
+      where: { id: parsed.data.userId },
+      data: { passwordHash },
+    });
+
+    revalidateAdminUserPaths();
+    return { success: true, temporaryPassword };
   } catch (error) {
     return handleAdminUserError(error);
   }
